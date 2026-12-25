@@ -31,7 +31,28 @@ Here's a code snippet from the engine code (on the left in C++) and scripting co
 
 ## How to build and run?
 
-- Clone the main branch recursively <code>git clone --recursive https://github.com/shadijiha/shado-opengl-api.git</code>
-- Run setup.bat
-- Open the solution file, switch to release mode
+Clone the main branch recursively <code>git clone --recursive https://github.com/shadijiha/shado-opengl-api.git</code>
+
+<code>scripts/setup.py</code> sets the engine up on every platform. It gets what is missing by itself: the git submodules, premake, and on macOS/Linux a private copy of the .NET 9 SDK if none is installed. It also saves the engine folder in the <code>SHADO_DIR</code> environment variable, which game projects use to find the engine. Only the C++ compiler has to be installed already.
+
+### Windows
+
+- Run <code>python scripts/setup.py</code>
+- Open <code>shado-opengl-api.slnx</code> in Visual Studio 2026, switch to release mode
 - Build and run and enjoy!
+
+### macOS (Apple Silicon)
+
+- Run <code>python3 scripts/setup.py --run</code>. It builds everything and opens the editor.
+- To edit code, open <code>shado-opengl-api.slnx</code> in JetBrains Rider.
+- The compiler is Apple's command line developer tools. If they are missing, run <code>xcode-select --install</code>.
+
+### Linux (x86_64)
+
+The same script runs on Linux, but the engine itself does not compile on Linux yet.
+
+### Game projects
+
+A game project has its own C# solution, whether you create it with File > New Project or use the sample in <code>shado-editor/resources/projects/Test 123</code>. Set it up with <code>python3 scripts/setup.py --project "shado-editor/resources/projects/Test 123"</code>. On Windows this generates the solution to build in Visual Studio. On macOS/Linux it also builds the scripts, so the editor can load them when you open the project.
+
+A project finds the engine through <code>SHADO_DIR</code>, so it can live anywhere on disk. Each project has a <code>README.md</code> with the command to run from its own folder.

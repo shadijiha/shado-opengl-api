@@ -117,6 +117,15 @@ project "shado-editor"
             "z"
         }
 
+    -- shado-editor/DotNet is not in git and only the Windows build fills it.
+    -- Create it so the copy below does not fail on a fresh clone. (On
+    -- macOS/Linux the build script deploys the managed assemblies itself.)
+    filter "system:macosx or linux"
+        postbuildcommands
+        {
+            '{MKDIR} "%{wks.location}/shado-editor/DotNet"',
+        }
+
     filter {}
 
     postbuildcommands

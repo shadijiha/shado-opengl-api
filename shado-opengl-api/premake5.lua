@@ -60,8 +60,7 @@ project "shado-opengl-api"
         "SHADO_ENABLE_ASSERTS",
         -- The bundled fmt in this spdlog fork uses consteval in a way that
         -- newer clang/gcc reject under C++20. Disable fmt's consteval checks.
-        "FMT_CONSTEVAL=",
-        "SHADO_OPENGL_SOLUTION_DIR_TODO_REMOVE=\"" .. path.getabsolute("%{wks.location}") .. "\""
+        "FMT_CONSTEVAL="
     }
 
     filter "system:windows"

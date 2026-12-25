@@ -253,7 +253,7 @@ namespace Shado {
         else if (path.extension() == ".cs") {
             icon = m_CSIcon;
         }
-        else if (path.extension() == ".sln") {
+        else if (path.extension() == ".sln" || path.extension() == ".slnx") {
             icon = m_SlnIcon;
         }
         else if (path.extension() == ".glsl" || path.extension() == ".shader") {

@@ -71,6 +71,25 @@ group "Dependancies"
 	include "shado-opengl-api/vendor/shado-bin-serialization/shado-bin-serialization"
 group ""
 
+-- macOS/Linux settings for vendored projects whose own premake files only
+-- cover Windows. They are set here, not inside the submodules, so that a fresh
+-- clone builds without local edits to third-party code.
+project "freetype"
+	-- The zlib copy bundled with this freetype does not compile on macOS/Linux
+	-- (its old zconf.h leaves `Byte` undefined there). Use the system zlib.
+	filter "system:macosx or linux"
+		defines { "FT_CONFIG_OPTION_SYSTEM_ZLIB" }
+	filter "system:linux"
+		pic "On"
+	filter {}
+
+project "shado-bin-serialization"
+	-- Its headers use std::optional and friends, and the project only sets a
+	-- C++ standard for Windows; clang and gcc would fall back to their default.
+	filter "system:macosx or linux"
+		cppdialect "C++20"
+	filter {}
+
 include "shado-opengl-api"
 include "sandbox"
 include "shado-editor"
