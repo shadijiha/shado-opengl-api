@@ -1,5 +1,6 @@
 #include "Project.h"
 
+#include <cstdlib>
 #include <fstream>
 
 #include "Application.h"
@@ -118,24 +119,32 @@ namespace Shado {
         }
         Project::SaveActive(projectPath / (projectName + ".sproj"));
 
-        // Copy premake file
-        constexpr std::string_view PREMAKE_BIN_DIR = "premake/premake5.exe";
-        SHADO_CORE_ASSERT(std::filesystem::exists(PREMAKE_BIN_DIR), "Premake binary not found");
-        std::filesystem::copy(PREMAKE_BIN_DIR, projectPath / "premake5.exe");
+        // Fills the project's name into a generated file.
+        auto withProjectName = [&projectName](std::string text) {
+            const std::string placeholder = "@PROJECT_NAME@";
+            for (size_t at = text.find(placeholder); at != std::string::npos; at = text.find(placeholder, at + projectName.size()))
+                text.replace(at, placeholder.size(), projectName);
+            return text;
+        };
 
-        // Generate premake bat file
-        std::ofstream batFile(projectPath / "GenerateSolution.bat");
-        batFile << "call \"" + (projectPath / "premake5.exe").string() + "\" vs2022\nPAUSE";
-        batFile.close();
-
-        // Generate premake5.lua
-        std::string solutionItems_TODO_REMOVE = std::string(SHADO_OPENGL_SOLUTION_DIR_TODO_REMOVE) + "/";
-        SHADO_CORE_ASSERT(std::filesystem::exists(solutionItems_TODO_REMOVE), "Solution items not found");
+        // The project's premake script. It finds the engine through the SHADO_DIR environment
+        // variable (the engine's scripts/setup.py sets it), so a project can live anywhere on
+        // disk and nothing from the engine, such as a premake executable, is copied into it.
         {
-            std::ofstream luaFile(projectPath / "premake5.lua");
-            luaFile << std::string("local RootDir = \"" + solutionItems_TODO_REMOVE + "\"\n") +
-                "include(RootDir .. \"premake/solution_items.lua\")\nworkspace \"" + projectName + "\""
-                R"(
+            std::string script = R"(-- C# scripts of a Shado game project.
+-- Generate the solution, and on macOS/Linux build the scripts, with the engine's setup script:
+--     python <engine folder>/scripts/setup.py --project <this folder>
+
+-- The engine folder. The engine's scripts/setup.py sets SHADO_DIR.
+local ShadoDir = os.getenv("SHADO_DIR")
+if not ShadoDir then
+	error("SHADO_DIR is not set. Run scripts/setup.py in the Shado engine folder, then open a new terminal.")
+end
+local RootDir = path.getabsolute(ShadoDir) .. "/"
+include(RootDir .. "premake/solution_items.lua")
+include(path.join(RootDir, "shado-opengl-api", "vendor", "Coral", "Premake", "CSExtensions.lua"))
+
+workspace "@PROJECT_NAME@"
 	architecture "x64"
 
 	configurations
@@ -149,11 +158,10 @@ outputdir = "%{cfg.buildcfg}-%{cfg.system}-%{cfg.architecture}"
 
 group "Shado"
 	include(RootDir .. "shado-opengl-api/vendor/Coral/Coral.Managed")
- 	include(RootDir .. "Shado-script-core")
+	include(RootDir .. "Shado-script-core")
 group ""
-)" +
-                "project \"" + projectName + "\"\n" +
-                R"(
+
+project "@PROJECT_NAME@"
 	kind "SharedLib"
 	language "C#"
 	dotnetframework "net9.0"
@@ -162,33 +170,56 @@ group ""
 	objdir ("bin-int/" .. outputdir .. "/%{prj.name}")
 
 	propertytags {
-        { "AppendTargetFrameworkToOutputPath", "false" },
-        { "Nullable", "enable" },
-    }
+		{ "AppendTargetFrameworkToOutputPath", "false" },
+		{ "Nullable", "enable" },
+	}
 
 	configurations
 	{
 		"Release"
 	}
-	
+
 	links
 	{
-		RootDir .. "shado-editor/ScriptCore/Shado-script-core.dll",
-		RootDir .. "shado-editor/DotNet/Coral.Managed.dll",
-		
+		"Coral.Managed",
+		"Shado-script-core"
 	}
 
 	files
 	{
 		"src/**.cs",
 	}
-
-	postbuildcommands
-	{
-		--("{COPY} \"$(ProjectDir)bin/Release-windows-x86_64/%{prj.name}/%{prj.name}.dll\" \"$(ProjectDir)Assets/%{prj.name}.dll\""),
-	}
 )";
+            std::ofstream luaFile(projectPath / "premake5.lua");
+            luaFile << withProjectName(script);
             luaFile.close();
+        }
+
+        // How to set the project up, for whoever opens the folder later.
+        {
+            std::string readme = R"(# @PROJECT_NAME@
+
+A Shado game project. C# scripts go in `src/`, assets in `Assets/`.
+
+## Setting up the C# solution
+
+Run the Shado engine's setup script on this folder. It generates `@PROJECT_NAME@.slnx`, and on macOS/Linux it also builds the scripts so the editor can load them. Run it again after adding or removing script files.
+
+From this folder:
+
+    Windows (PowerShell):  python "$env:SHADO_DIR\scripts\setup.py" --project .
+    Windows (cmd):         python "%SHADO_DIR%\scripts\setup.py" --project .
+    macOS / Linux:         python3 "$SHADO_DIR/scripts/setup.py" --project .
+
+`SHADO_DIR` is the Shado engine folder. Running `scripts/setup.py` in the engine folder once sets it; open a new terminal afterwards. If it is not set, give the full path instead:
+
+    python <engine folder>/scripts/setup.py --project <this folder>
+
+On Windows, then open `@PROJECT_NAME@.slnx` in Visual Studio and build it in Release. On macOS/Linux, open it in JetBrains Rider to edit the scripts.
+)";
+            std::ofstream readmeFile(projectPath / "README.md");
+            readmeFile << withProjectName(readme);
+            readmeFile.close();
         }
 
         // Generate a sample C# class
@@ -221,11 +252,17 @@ namespace )" + projectName + R"( {
             sampleClass.close();
         }
 
-        // Run the bat file
-        //std::system((projectPath / "GenerateSolution.bat").string().c_str());
-
-        // TODO: Run MSBuild
-
+        // The solution is generated, and the scripts built, by the engine's setup script.
+        const char* engineDir = std::getenv("SHADO_DIR");
+        if (engineDir && *engineDir) {
+            SHADO_CORE_INFO("Project created. To build its C# scripts run: python \"{0}\" --project \"{1}\"",
+                            (std::filesystem::path(engineDir) / "scripts" / "setup.py").string(), projectPath.string());
+        }
+        else {
+            SHADO_CORE_WARN("Project created, but SHADO_DIR is not set, so its premake5.lua cannot find the engine. "
+                            "Run scripts/setup.py in the engine folder once, then: "
+                            "python scripts/setup.py --project \"{0}\"", projectPath.string());
+        }
 
         return project->GetConfig();
     }

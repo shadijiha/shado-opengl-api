@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""Sets up, builds and runs the Shado engine. Works on Windows, macOS and Linux.
+
+    python3 scripts/setup.py                  check dependencies, generate project files
+    python3 scripts/setup.py --build          ... then build the engine and the editor   (macOS/Linux)
+    python3 scripts/setup.py --run            ... then build and start the editor        (macOS/Linux)
+    python3 scripts/setup.py --project DIR    set up the C# project of a game in DIR
+
+"Check dependencies" means the script gets what is missing, so nothing has to
+be installed by hand with Homebrew, apt and the like:
+
+  git submodules   fetched if a clone was made without --recursive
+  premake          the latest official release is downloaded into premake/bin/,
+                   and replaced when a newer one comes out
+  .NET 9 SDK       an installed one is used; otherwise (macOS/Linux) a private
+                   copy is downloaded into .dotnet/
+  C++ compiler     checked only: it comes with the OS (Xcode command line tools,
+                   gcc, Visual Studio)
+  SHADO_DIR        environment variable holding the engine folder, saved for new
+                   terminals so game projects anywhere on disk can find the engine
+
+Only the Python standard library is used (Python 3.8 or newer).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SYSTEM = platform.system()  # "Windows", "Darwin" or "Linux"
+MACHINE = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(
+    platform.machine().lower(), platform.machine().lower())
+IS_WINDOWS = SYSTEM == "Windows"
+
+ENGINE_DIR_VAR = "SHADO_DIR"
+
+# Visual Studio 2026 solution (.slnx). JetBrains Rider opens it on macOS/Linux.
+VS_ACTION = "vs2026"
+MAKE_ACTION = "gmake"
+
+# premake is not kept in git. Its latest official release is downloaded into premake/bin/ and
+# replaced when a newer one comes out. GitHub is asked for the latest release once a day at most.
+PREMAKE_LATEST_RELEASE = "https://api.github.com/repos/premake/premake-core/releases/latest"
+PREMAKE_CHECK_INTERVAL = 24 * 60 * 60  # seconds
+# (system, machine): how the name of the release file for that machine ends
+PREMAKE_ASSETS = {
+    ("Windows", "x86_64"): "-windows.zip",
+    ("Darwin", "arm64"): "-macosx.tar.gz",
+    ("Darwin", "x86_64"): "-macosx-x64.tar.gz",
+    ("Linux", "x86_64"): "-linux.tar.gz",
+}
+# Where the downloaded executable lives; bin/ folders are ignored by git. A release.txt next to
+# it names the release it came from, and that file's age says when GitHub was last asked.
+PREMAKE_BINARY = ROOT / "premake" / "bin" / ("premake5.exe" if IS_WINDOWS else "premake5")
+
+# The C# assemblies target net9.0, so the 9.x runtime has to be present.
+DOTNET_MAJOR = 9
+DOTNET_INSTALL_SCRIPT = "https://dot.net/v1/dotnet-install.sh"
+DOTNET_DOWNLOAD_PAGE = "https://dotnet.microsoft.com/download/dotnet/%d.0" % DOTNET_MAJOR
+
+CORAL_MANAGED = ROOT / "shado-opengl-api" / "vendor" / "Coral" / "Coral.Managed"
+SCRIPT_CORE = ROOT / "Shado-script-core"
+
+
+# --- small helpers -----------------------------------------------------------
+
+def log(message: str) -> None:
+    print(">> " + message, flush=True)
+
+
+def fail(message: str) -> "NoReturn":
+    print("error: " + message, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def run(command, cwd: Path = ROOT, quiet: bool = False, check: bool = True) -> int:
+    """Runs a command. With quiet=True its normal output is hidden; errors still show."""
+    command = [str(part) for part in command]
+    try:
+        result = subprocess.run(command, cwd=str(cwd), stdout=subprocess.DEVNULL if quiet else None)
+    except OSError as error:
+        fail("could not start %s: %s" % (command[0], error))
+    if check and result.returncode != 0:
+        fail("this command failed with exit code %d:\n  %s" % (result.returncode, " ".join(command)))
+    return result.returncode
+
+
+def output_of(command, cwd: Path = None) -> "str | None":
+    """Output of a command, or None if it could not run or failed."""
+    try:
+        result = subprocess.run([str(part) for part in command], cwd=str(cwd) if cwd else None,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    except OSError:
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def fetch(url: str, headers: "dict | None" = None, timeout: int = 60) -> bytes:
+    """The content behind an https URL. Raises OSError if it cannot be had."""
+    headers = headers or {}
+    if not url.startswith("https://"):
+        raise OSError("refusing a connection that is not https: " + url)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+            if not response.geturl().startswith("https://"):
+                raise OSError("redirected to a connection that is not https: " + response.geturl())
+            return response.read()
+    except Exception as error:  # some Python installs have no CA certificates; curl and wget do
+        first_error = error
+    if shutil.which("curl"):
+        command = ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]
+        for name, value in headers.items():
+            command += ["-H", "%s: %s" % (name, value)]
+    elif shutil.which("wget"):
+        command = ["wget", "-q", "--https-only", "-O", "-"] + ["--header=%s: %s" % item for item in headers.items()]
+    else:
+        raise OSError(str(first_error))
+    result = subprocess.run(command + [url], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if result.returncode != 0:
+        raise OSError(str(first_error))
+    return result.stdout
+
+
+def download(url: str, destination: Path) -> None:
+    try:
+        destination.write_bytes(fetch(url, timeout=120))
+    except OSError as error:
+        fail("could not download %s: %s" % (url, error))
+
+
+def subfolders(folder: Path) -> list:
+    try:
+        return [entry for entry in folder.iterdir() if entry.is_dir()]
+    except OSError:
+        return []
+
+
+# --- git submodules ----------------------------------------------------------
+
+def ensure_submodules() -> None:
+    """Fetches submodules that were never checked out. Leaves the others alone."""
+    listed = (ROOT / ".gitmodules").read_text() if (ROOT / ".gitmodules").exists() else ""
+    top_level = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", listed, re.MULTILINE)
+    if not top_level:
+        return
+
+    status = output_of(["git", "submodule", "status", "--recursive"], cwd=ROOT) if shutil.which("git") else None
+    if status is None:
+        # Not a git clone (for example a ZIP download), or no git: we can only look.
+        empty = [path for path in top_level if not _entries(ROOT / path)]
+        if empty:
+            fail("these submodules are missing: %s\n  Get the engine with: git clone --recursive <url>"
+                 % ", ".join(empty))
+        return
+
+    # A leading "-" marks a submodule that is not initialized.
+    missing = [line[1:].split()[1] for line in status.splitlines() if line.startswith("-") and len(line.split()) > 1]
+    if not missing:
+        return
+    # `git submodule update` takes top-level paths; a nested one is reached through its parent.
+    parents = sorted({top for top in top_level for path in missing if path == top or path.startswith(top + "/")})
+    log("Fetching git submodules: " + ", ".join(parents))
+    run(["git", "submodule", "update", "--init", "--recursive", "--"] + parents)
+
+
+def _entries(folder: Path):
+    try:
+        return list(folder.iterdir())
+    except OSError:
+        return []
+
+
+# --- premake -----------------------------------------------------------------
+
+_premake = None
+
+
+def premake() -> Path:
+    """The premake5 to use: premake's latest release, kept in premake/bin/."""
+    global _premake
+    if _premake is None:
+        _premake = _find_premake()
+    return _premake
+
+
+def premake_check(binary: Path) -> tuple:
+    """(version, "") if this premake starts on this machine, otherwise (None, why not)."""
+    if not binary.is_file():
+        return None, "it is not there"
+    try:
+        # Run it outside the repo so that it does not load our premake5.lua.
+        result = subprocess.run([str(binary), "--version"], cwd=tempfile.gettempdir(), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True)
+    except OSError as error:
+        return None, str(error)
+    printed = result.stdout.strip()
+    if result.returncode != 0:
+        return None, printed.splitlines()[-1] if printed else "exit code %d" % result.returncode
+    found = re.search(r"(\d+\.\d+\.\d+\S*)\s*$", printed)
+    return (found.group(1) if found else "of unknown version"), ""
+
+
+def _latest_premake_release() -> dict:
+    """premake's latest release according to GitHub: its tag, and for each file its URL and sha256."""
+    listing = json.loads(fetch(PREMAKE_LATEST_RELEASE, {"Accept": "application/vnd.github+json",
+                                                        "User-Agent": "shado-setup"}).decode("utf-8"))
+    files = {}
+    for asset in listing.get("assets", []):
+        digest = asset.get("digest") or ""
+        files[asset["name"]] = (asset["browser_download_url"],
+                                digest[len("sha256:"):] if digest.startswith("sha256:") else None)
+    return {"tag": listing["tag_name"], "files": files}
+
+
+def _install_premake(release: dict, ending: str) -> "str | None":
+    """Downloads the release's file for this machine and puts its executable in premake/bin/.
+    Returns None if that worked, otherwise what went wrong. A premake that is already there is
+    only replaced once the new one has been seen to start."""
+    version = release["tag"].lstrip("v")
+    names = [name for name in release["files"] if name.startswith("premake-") and name.endswith(ending)]
+    if not names:
+        return "premake %s has no download for %s %s" % (version, SYSTEM, MACHINE)
+    url, sha256 = release["files"][names[0]]
+    log("Downloading premake %s for %s %s..." % (version, SYSTEM, MACHINE))
+    try:
+        archive = fetch(url, timeout=120)
+    except OSError as error:
+        return "could not download %s (%s)" % (names[0], error)
+    if sha256 and hashlib.sha256(archive).hexdigest() != sha256:
+        return "the downloaded %s does not match the checksum GitHub lists for it" % names[0]
+
+    member = "premake5.exe" if names[0].endswith(".zip") else "premake5"
+    try:
+        if names[0].endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+                executable = bundle.read(member)
+        else:
+            with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+                inside = [name for name in bundle.getnames() if name.lstrip("./") == member]
+                executable = bundle.extractfile(inside[0]).read()
+    except (KeyError, IndexError, AttributeError, OSError) as error:
+        return "could not find %s inside %s (%s)" % (member, names[0], error)
+
+    PREMAKE_BINARY.parent.mkdir(parents=True, exist_ok=True)
+    candidate = PREMAKE_BINARY.with_name("new-" + PREMAKE_BINARY.name)
+    candidate.write_bytes(executable)
+    candidate.chmod(0o755)
+    starts, why_not = premake_check(candidate)
+    if not starts:
+        candidate.unlink()
+        return "premake %s does not start on this machine (%s)" % (version, why_not)
+    os.replace(str(candidate), str(PREMAKE_BINARY))
+    return None
+
+
+def _find_premake() -> Path:
+    ending = PREMAKE_ASSETS.get(("Windows", "x86_64") if IS_WINDOWS else (SYSTEM, MACHINE))
+    problem = "premake publishes no binary for %s %s" % (SYSTEM, MACHINE)
+    if ending:
+        have, _ = premake_check(PREMAKE_BINARY)
+        release_file = PREMAKE_BINARY.with_name("release.txt")
+        have_tag = release_file.read_text().strip() if release_file.is_file() else None
+        if have and have_tag and time.time() - release_file.stat().st_mtime < PREMAKE_CHECK_INTERVAL:
+            return PREMAKE_BINARY  # GitHub was asked recently
+
+        try:
+            release, problem = _latest_premake_release(), None
+        except Exception as error:
+            release, problem = None, "could not ask GitHub for premake's latest release (%s)" % error
+        if release:
+            # A binary from before release.txt existed is recognised by the version it reports.
+            current = have and (have_tag == release["tag"] or (not have_tag and have == release["tag"].lstrip("v")))
+            if not current:
+                problem = _install_premake(release, ending)
+            if not problem:
+                release_file.write_text(release["tag"] + "\n")  # this also notes when GitHub was asked
+                return PREMAKE_BINARY
+        if have:
+            log("%s. Keeping the premake %s that is already here." % (problem, have))
+            if release_file.is_file():
+                os.utime(str(release_file))  # ask again tomorrow, not on every run
+            return PREMAKE_BINARY
+
+    on_path = shutil.which("premake5")
+    if on_path:
+        log("%s. Using %s instead." % (problem, on_path))
+        return Path(on_path)
+    fail("%s.\n  To use your own, put premake on PATH as 'premake5': https://premake.github.io/download" % problem)
+
+
+def generate(action: str, folder: Path = ROOT) -> None:
+    run([premake(), action], cwd=folder, quiet=True)
+
+
+# --- C/C++ toolchain ---------------------------------------------------------
+
+# System headers the Linux build includes: OpenGL (GLEW), X11 (GLFW) and zlib (freetype).
+LINUX_HEADERS = ("GL/gl.h", "GL/glu.h", "X11/Xlib.h", "X11/extensions/Xrandr.h", "X11/extensions/Xinerama.h",
+                 "X11/Xcursor/Xcursor.h", "X11/extensions/XInput2.h", "zlib.h")
+
+def missing_headers(headers, compiler: str = "cc") -> list:
+    """The headers the C compiler cannot find. Asking the compiler works wherever a distribution
+    keeps its headers. A header counts as missing only if the compiler names it in its error, so
+    a compiler that fails for some other reason is not reported as a missing package."""
+    missing = []
+    for header in headers:
+        try:
+            result = subprocess.run([compiler, "-E", "-x", "c", "-"], input=("#include <%s>\n" % header).encode(),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError:
+            continue
+        if result.returncode != 0 and header.encode() in result.stderr:
+            missing.append(header)
+    return missing
+
+
+def check_toolchain() -> None:
+    """The compiler comes from the operating system. It cannot be downloaded into the repo."""
+    if SYSTEM == "Darwin":
+        if output_of(["xcode-select", "-p"]) is None:
+            fail("Apple's command line developer tools (clang, make) are missing.\n"
+                 "  Install them with:  xcode-select --install")
+    elif SYSTEM == "Linux":
+        missing = [tool for tool in ("make", "cc", "g++") if not shutil.which(tool)] or missing_headers(LINUX_HEADERS)
+        if missing:
+            fail("missing build tools or headers: %s\n"
+                 "  Install your distribution's compiler and the X11/OpenGL headers, for example:\n"
+                 "    Debian/Ubuntu: sudo apt install build-essential libgl1-mesa-dev libglu1-mesa-dev "
+                 "libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev zlib1g-dev\n"
+                 "    Fedora:        sudo dnf install gcc-c++ make mesa-libGL-devel mesa-libGLU-devel "
+                 "libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel zlib-devel"
+                 % " ".join(missing))
+
+
+# --- .NET --------------------------------------------------------------------
+
+def _sdk_majors(sdk_names) -> list:
+    majors = [name.split(".")[0] for name in sdk_names]
+    return [int(major) for major in majors if major.isdigit()]
+
+
+def dotnet_root_ok(root: "Path | None") -> bool:
+    """True if this .NET install can build the C# projects (SDK 9+) and host them (9.x runtime)."""
+    if not root:
+        return False
+    try:
+        if not (root / "dotnet").is_file() or not os.access(str(root / "dotnet"), os.X_OK):
+            return False
+        if not (root / "host" / "fxr").is_dir():
+            return False
+    except OSError:  # a folder we are not allowed to look into is not a usable install
+        return False
+    runtimes = subfolders(root / "shared" / "Microsoft.NETCore.App")
+    if not any(runtime.name.startswith("%d." % DOTNET_MAJOR) for runtime in runtimes):
+        return False
+    return any(major >= DOTNET_MAJOR for major in _sdk_majors(sdk.name for sdk in subfolders(root / "sdk")))
+
+
+def _find_dotnet_root() -> "Path | None":
+    home = Path.home()
+    candidates = []
+    # 1. An explicit DOTNET_ROOT, then the private copy from an earlier run.
+    if os.environ.get("DOTNET_ROOT"):
+        candidates.append(Path(os.environ["DOTNET_ROOT"]))
+    candidates.append(ROOT / ".dotnet")
+    # 2. The dotnet on PATH. Asking it where its runtimes are sees through wrapper scripts and symlinks.
+    if shutil.which("dotnet"):
+        for line in (output_of(["dotnet", "--list-runtimes"]) or "").splitlines():
+            found = re.match(r"Microsoft\.NETCore\.App \S+ \[(.+)[/\\]shared[/\\]Microsoft\.NETCore\.App\]$", line.strip())
+            if found:
+                candidates.append(Path(found.group(1)))
+    # 3. Standard install locations (official installers, distro packages, dotnet-install, Homebrew).
+    candidates += [Path(path) for path in (
+        "/usr/local/share/dotnet", "/usr/share/dotnet", "/usr/lib/dotnet", "/usr/lib64/dotnet",
+        str(home / ".dotnet"),
+        "/opt/homebrew/opt/dotnet@9/libexec", "/opt/homebrew/opt/dotnet/libexec",
+        "/usr/local/opt/dotnet@9/libexec", "/usr/local/opt/dotnet/libexec")]
+    for candidate in candidates:
+        if dotnet_root_ok(candidate):
+            return candidate
+    return None
+
+
+def _install_private_dotnet() -> Path:
+    """Downloads the .NET SDK into .dotnet/ with Microsoft's install script. Nothing system-wide."""
+    destination = ROOT / ".dotnet"
+    log("No .NET %d SDK found. Downloading a private copy into %s" % (DOTNET_MAJOR, destination))
+    log("(one time: a 210 MB download, 600 MB on disk; delete that folder to remove it)")
+    if not shutil.which("bash"):
+        fail("bash is needed to run Microsoft's .NET install script. Install the .NET %d SDK from %s instead."
+             % (DOTNET_MAJOR, DOTNET_DOWNLOAD_PAGE))
+    with tempfile.TemporaryDirectory() as scratch:
+        installer = Path(scratch) / "dotnet-install.sh"
+        download(DOTNET_INSTALL_SCRIPT, installer)
+        code = run(["bash", installer, "--channel", "%d.0" % DOTNET_MAJOR, "--install-dir", destination, "--no-path"],
+                   check=False)
+    if code != 0 or not dotnet_root_ok(destination):
+        fail("could not install the .NET %d SDK into %s (see above).\n"
+             "  Install it from %s and run this again." % (DOTNET_MAJOR, destination, DOTNET_DOWNLOAD_PAGE))
+    return destination
+
+
+def ensure_dotnet() -> None:
+    """Makes `dotnet` usable for the build, and DOTNET_ROOT known to the editor."""
+    if IS_WINDOWS:
+        # Visual Studio brings the SDK on Windows; check it, do not install it.
+        sdks = (output_of(["dotnet", "--list-sdks"]) or "").split("\n") if shutil.which("dotnet") else []
+        if not any(major >= DOTNET_MAJOR for major in _sdk_majors(line.strip() for line in sdks if line.strip())):
+            log("WARNING: no .NET %d SDK found. Install it with Visual Studio or from %s"
+                % (DOTNET_MAJOR, DOTNET_DOWNLOAD_PAGE))
+        return
+    root = _find_dotnet_root() or _install_private_dotnet()
+    # The editor loads the .NET runtime from DOTNET_ROOT (host/fxr/*/libhostfxr.*).
+    os.environ["DOTNET_ROOT"] = str(root)
+    os.environ["PATH"] = str(root) + os.pathsep + os.environ.get("PATH", "")
+    os.environ["DOTNET_NOLOGO"] = "1"
+    log(".NET: " + str(root))
+
+
+# --- SHADO_DIR ---------------------------------------------------------------
+
+def set_engine_dir(save_for_new_terminals: bool) -> None:
+    """Points SHADO_DIR at this folder: for this run always, and for future terminals if asked."""
+    value = str(ROOT)
+    os.environ[ENGINE_DIR_VAR] = value
+    if not save_for_new_terminals:
+        return
+
+    if IS_WINDOWS:
+        if run(["setx", ENGINE_DIR_VAR, value], quiet=True, check=False) == 0:
+            log("%s=%s (saved in your user environment variables)" % (ENGINE_DIR_VAR, value))
+        else:
+            log("WARNING: could not save %s. Set it yourself to: %s" % (ENGINE_DIR_VAR, value))
+        return
+
+    # There is no registry on macOS/Linux: the variable is exported from the shell's startup file.
+    shell = Path(os.environ.get("SHELL", "")).name
+    if shell == "zsh":
+        profile = Path(os.environ.get("ZDOTDIR") or str(Path.home())) / ".zshenv"
+    elif shell == "bash":
+        profile = Path.home() / (".bash_profile" if SYSTEM == "Darwin" else ".bashrc")
+    else:
+        profile = Path.home() / ".profile"
+    export = "export %s=%s" % (ENGINE_DIR_VAR, shlex.quote(value))
+    try:
+        if _save_in_shell_profile(profile, export):
+            log("%s=%s (saved in %s; open a new terminal to pick it up)" % (ENGINE_DIR_VAR, value, profile))
+        else:
+            log("%s=%s (already saved in %s)" % (ENGINE_DIR_VAR, value, profile))
+    except (OSError, UnicodeError) as error:
+        log("WARNING: could not save %s in %s (%s). Add this line yourself: %s"
+            % (ENGINE_DIR_VAR, profile, error, export))
+
+
+def _save_in_shell_profile(profile: Path, export: str) -> bool:
+    """Adds or updates our one export line; the rest of the file is left exactly as it is.
+    Returns False if the line was already there."""
+    # Read and write without translating anything: odd bytes and line endings stay as they are.
+    raw = {"encoding": "utf-8", "errors": "surrogateescape", "newline": ""}
+    text = ""
+    if profile.exists():
+        with open(str(profile), "r", **raw) as handle:
+            text = handle.read()
+    ours = re.search(r"^export %s=.*$" % ENGINE_DIR_VAR, text, re.MULTILINE)
+    if ours and ours.group(0) == export:
+        return False
+    if not ours:
+        # Appending cannot damage what is already in the file.
+        separator = "" if not text else ("\n" if text.endswith("\n") else "\n\n")
+        with open(str(profile), "a", **raw) as handle:
+            handle.write(separator + "# Shado engine folder, added by its scripts/setup.py\n" + export + "\n")
+        return True
+    # The engine moved: swap the old line for the new one, through a temporary file so that an
+    # interrupted write cannot leave a half-written startup file behind.
+    target = profile.resolve()  # a symlinked dotfile stays a symlink
+    temporary = target.with_name(target.name + ".shado-tmp")
+    with open(str(temporary), "w", **raw) as handle:
+        handle.write(text[:ours.start()] + export + text[ours.end():])
+    shutil.copymode(str(target), str(temporary))
+    os.replace(str(temporary), str(target))
+    return True
+
+
+# --- build and run (macOS/Linux) ---------------------------------------------
+
+def editor_binary() -> "Path | None":
+    system = "macosx" if SYSTEM == "Darwin" else "linux"
+    arch = "AARCH64" if MACHINE == "arm64" else "x86_64"  # premake's %{cfg.architecture}
+    expected = ROOT / "bin" / ("Release-%s-%s" % (system, arch)) / "shado-editor" / "shado-editor"
+    if expected.is_file():
+        return expected
+    found = sorted((ROOT / "bin").glob("Release-*/shado-editor/shado-editor"))
+    return found[0] if found else None
+
+
+def build(clean: bool) -> None:
+    """Native code with make, C# assemblies with dotnet, then the assemblies next to the editor."""
+    if clean:
+        log("Cleaning...")
+        run(["make", "config=release", "clean"], quiet=True, check=False)
+
+    log("Building native code (engine, editor, dependencies)...")
+    jobs = [] if "MAKEFLAGS" in os.environ else ["-j%d" % (os.cpu_count() or 1)]
+    run(["make"] + jobs + ["config=release", "shado-editor"])
+
+    log("Building C# assemblies...")
+    # Coral.Managed from its own static csproj; Shado-script-core from the csproj premake generated.
+    flags = ["-c", "Release", "--nologo", "-v", "q"]
+    run(["dotnet", "build", CORAL_MANAGED / "Coral.Managed-Static.csproj", "-o", CORAL_MANAGED / "bin-managed"] + flags)
+    run(["dotnet", "build", SCRIPT_CORE / "Shado-script-core.csproj", "-o", SCRIPT_CORE / "bin-core"] + flags)
+
+    editor = editor_binary()
+    if editor is None:
+        fail("the build finished but bin/Release-*/shado-editor/shado-editor is not there.")
+    deploy = editor.parent / "DotNet"
+    log("Copying the C# assemblies to %s" % deploy.relative_to(ROOT))
+    deploy.mkdir(parents=True, exist_ok=True)
+    for assembly in (CORAL_MANAGED / "bin-managed" / "Coral.Managed.dll",
+                     CORAL_MANAGED / "bin-managed" / "Coral.Managed.runtimeconfig.json",
+                     CORAL_MANAGED / "bin-managed" / "Coral.Managed.deps.json",
+                     SCRIPT_CORE / "bin-core" / "Shado-script-core.dll"):
+        shutil.copy2(str(assembly), str(deploy))
+
+
+def run_editor() -> None:
+    editor = editor_binary()
+    if editor is None:
+        fail("the editor is not built yet. Run: python3 scripts/setup.py --run")
+    log("Starting the editor: %s" % editor.relative_to(ROOT))
+    sys.stdout.flush()
+    os.chdir(str(ROOT))
+    os.execv(str(editor), [str(editor)])
+
+
+# --- game projects -----------------------------------------------------------
+
+def setup_project(folder: Path) -> None:
+    """Generates the C# solution of a game project and, on macOS/Linux, builds its script assembly."""
+    folder = folder.resolve()
+    if folder.is_file():
+        folder = folder.parent
+    if not (folder / "premake5.lua").is_file():
+        fail("%s has no premake5.lua, so it is not a Shado game project." % folder)
+
+    log("Generating the C# solution in %s" % folder)
+    generate(VS_ACTION, folder)
+    if IS_WINDOWS:
+        log("Open the .slnx in that folder with Visual Studio and build it.")
+        return
+
+    # The .sproj names the project and says where the editor loads its script assembly from.
+    projects = sorted(folder.glob("*.sproj"))
+    settings = projects[0].read_text() if projects else ""
+    name = re.search(r"^\s*Name:\s*(.+?)\s*$", settings, re.MULTILINE)
+    module = re.search(r"^\s*ScriptModulePath:\s*(.+?)\s*$", settings, re.MULTILINE)
+    if not name or not module:
+        fail("%s has no .sproj file with a Name and a ScriptModulePath." % folder)
+    name, module = (found.group(1).strip("\"'") for found in (name, module))  # YAML may quote the values
+    csproj = folder / (name + ".csproj")
+    if not csproj.is_file():
+        fail("premake did not generate %s. The project in premake5.lua must be named like the .sproj's Name."
+             % csproj.name)
+    assembly = folder / module.replace("\\", "/")  # may be absolute; then `folder` is ignored
+
+    # No -p:Platform here on purpose. premake's x64 platform would mark the assembly x64-only, which
+    # an Apple Silicon editor cannot load. The default (AnyCPU) loads everywhere; -o puts it in place.
+    log("Building %s..." % csproj.name)
+    run(["dotnet", "build", csproj, "-c", "Release", "-o", assembly.parent, "--nologo", "-v", "q"])
+    if not assembly.is_file():
+        fail("the build finished but %s is not there." % assembly)
+    log("Done. The editor loads this project's scripts from %s" % assembly)
+
+
+# --- main --------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Sets up, builds and runs the Shado engine.",
+        epilog="Without options: checks dependencies and generates the project files.")
+    parser.add_argument("--build", action="store_true", help="also build the engine and the editor (macOS/Linux)")
+    parser.add_argument("--run", action="store_true", help="also build, then start the editor (macOS/Linux)")
+    parser.add_argument("--no-build", action="store_true", help="with --run: start the editor without rebuilding")
+    parser.add_argument("--clean", action="store_true", help="with --build or --run: clean before building")
+    parser.add_argument("--project", metavar="DIR", help="set up the C# project of the game in DIR instead")
+    parser.add_argument("--no-global-env", action="store_true",
+                        help="do not save %s for new terminals" % ENGINE_DIR_VAR)
+    options = parser.parse_args()
+
+    wants_build = (options.build or options.run) and not options.no_build
+    if IS_WINDOWS and (options.build or options.run):
+        fail("--build and --run are for macOS/Linux. On Windows, build shado-opengl-api.slnx in Visual Studio.")
+
+    log("Shado setup on %s %s" % (SYSTEM, MACHINE))
+    ensure_submodules()
+    log("premake: %s (%s)" % (premake_check(premake())[0], premake()))
+    ensure_dotnet()
+    set_engine_dir(not options.no_global_env)
+
+    if options.project:
+        setup_project(Path(options.project))
+        return
+
+    if options.run and options.no_build:
+        run_editor()
+
+    check_toolchain()
+    log("Generating project files (%s)..." % (VS_ACTION if IS_WINDOWS else MAKE_ACTION + ", " + VS_ACTION))
+    if not IS_WINDOWS:
+        generate(MAKE_ACTION)
+    generate(VS_ACTION)
+
+    if wants_build:
+        build(options.clean)
+    if options.run:
+        run_editor()
+
+    if IS_WINDOWS:
+        log("Done. Open shado-opengl-api.slnx in Visual Studio, switch to Release and build.")
+    elif wants_build:
+        log("Done. Start the editor with: python3 scripts/setup.py --run --no-build")
+    else:
+        log("Done. Build and start the editor with: python3 scripts/setup.py --run")
+        log("To edit code, open shado-opengl-api.slnx in JetBrains Rider.")
+
+
+if __name__ == "__main__":
+    if sys.version_info < (3, 8):
+        sys.exit("This script needs Python 3.8 or newer.")
+    main()

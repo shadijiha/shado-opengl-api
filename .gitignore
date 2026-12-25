@@ -8,6 +8,9 @@ bin-core/
 bin-managed/
 **/obj/
 
+# Private .NET SDK downloaded by scripts/setup.py when no .NET 9 SDK is installed
+/.dotnet/
+
 # Log files
 *.log
 *.tlog
@@ -30,6 +33,7 @@ bin-managed/
 /shado-editor/Makefile
 /sandbox/Makefile
 /Shado-script-core/Makefile
+/shado-opengl-api/vendor/GLEW/Makefile
 *.make
 
 **.csproj
