@@ -33,7 +33,7 @@ Here's a code snippet from the engine code (on the left in C++) and scripting co
 
 Clone the main branch recursively <code>git clone --recursive https://github.com/shadijiha/shado-opengl-api.git</code>
 
-<code>scripts/setup.py</code> sets the engine up on every platform. It gets what is missing by itself: the git submodules, premake, and on macOS/Linux a private copy of the .NET 9 SDK if none is installed. It also saves the engine folder in the <code>SHADO_DIR</code> environment variable, which game projects use to find the engine. Only the C++ compiler has to be installed already.
+<code>scripts/setup.py</code> sets the engine up on every platform. It gets what is missing by itself: the git submodules, premake, and on macOS/Linux a private copy of the .NET 9 SDK if no installed one will do. It also saves the engine folder in the <code>SHADO_DIR</code> environment variable, which game projects use to find the engine. Terminals opened afterwards have it; for the terminal the script ran in, the script prints the line to run. Only the C++ compiler has to be installed already.
 
 ### Windows
 
@@ -44,7 +44,8 @@ Clone the main branch recursively <code>git clone --recursive https://github.com
 ### macOS (Apple Silicon)
 
 - Run <code>python3 scripts/setup.py --run</code>. It builds everything and opens the editor.
-- To edit code, open <code>shado-opengl-api.slnx</code> in JetBrains Rider.
+- To edit the C# code, open <code>shado-opengl-api.slnx</code> in JetBrains Rider. On macOS/Linux this solution holds the C# projects only, because MSBuild cannot build the Visual C++ projects there; the C++ code is built by the script, with make.
+- A <code>.slnx</code> needs the MSBuild of the .NET SDK 9.0.200 or newer. If Rider reports <code>MSB4068</code>, it picked an older one (Mono's, for example): the setup script prints the two paths to choose in Settings > Build, Execution, Deployment > Toolset and Build.
 - The compiler is Apple's command line developer tools. If they are missing, run <code>xcode-select --install</code>.
 
 ### Linux (x86_64)

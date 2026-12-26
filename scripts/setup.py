@@ -13,7 +13,8 @@ be installed by hand with Homebrew, apt and the like:
   premake          the latest official release is downloaded into premake/bin/,
                    and replaced when a newer one comes out
   .NET 9 SDK       an installed one is used; otherwise (macOS/Linux) a private
-                   copy is downloaded into .dotnet/
+                   copy is downloaded into .dotnet/. That also happens when no SDK
+                   on the machine is recent enough to open a .slnx solution
   C++ compiler     checked only: it comes with the OS (Xcode command line tools,
                    gcc, Visual Studio)
   SHADO_DIR        environment variable holding the engine folder, saved for new
@@ -49,7 +50,8 @@ IS_WINDOWS = SYSTEM == "Windows"
 
 ENGINE_DIR_VAR = "SHADO_DIR"
 
-# Visual Studio 2026 solution (.slnx). JetBrains Rider opens it on macOS/Linux.
+# Visual Studio 2026 solution (.slnx). On macOS/Linux it holds the C# projects only (see
+# premake5.lua) and JetBrains Rider opens it; the native code is built with make there.
 VS_ACTION = "vs2026"
 MAKE_ACTION = "gmake"
 
@@ -70,6 +72,9 @@ PREMAKE_BINARY = ROOT / "premake" / "bin" / ("premake5.exe" if IS_WINDOWS else "
 
 # The C# assemblies target net9.0, so the 9.x runtime has to be present.
 DOTNET_MAJOR = 9
+# MSBuild reads the .slnx solution format since the .NET SDK 9.0.200. An older one, and the MSBuild
+# that comes with Mono, stops at the first line of a .slnx with error MSB4068.
+SLNX_MIN_SDK = (9, 0, 200)
 DOTNET_INSTALL_SCRIPT = "https://dot.net/v1/dotnet-install.sh"
 DOTNET_DOWNLOAD_PAGE = "https://dotnet.microsoft.com/download/dotnet/%d.0" % DOTNET_MAJOR
 
@@ -354,6 +359,26 @@ def _sdk_majors(sdk_names) -> list:
     return [int(major) for major in majors if major.isdigit()]
 
 
+def slnx_msbuild(root: "Path | None") -> "Path | None":
+    """The MSBuild.dll of this .NET install if it can open a .slnx solution, otherwise None.
+    `dotnet` runs the newest SDK of an install, so that is the one looked at."""
+    if not root:
+        return None
+
+    def version(sdk: Path) -> tuple:  # "9.0.119" -> (9, 0, 119); a preview counts as its release
+        found = re.match(r"(\d+)\.(\d+)\.(\d+)", sdk.name)
+        return tuple(int(part) for part in found.groups()) if found else (0, 0, 0)
+
+    sdks = sorted(subfolders(root / "sdk"), key=version)
+    if not sdks or version(sdks[-1]) < SLNX_MIN_SDK:
+        return None
+    msbuild = sdks[-1] / "MSBuild.dll"
+    try:
+        return msbuild if msbuild.is_file() and (root / "dotnet").is_file() else None
+    except OSError:  # a folder we are not allowed to look into
+        return None
+
+
 def dotnet_root_ok(root: "Path | None") -> bool:
     """True if this .NET install can build the C# projects (SDK 9+) and host them (9.x runtime)."""
     if not root:
@@ -371,7 +396,8 @@ def dotnet_root_ok(root: "Path | None") -> bool:
     return any(major >= DOTNET_MAJOR for major in _sdk_majors(sdk.name for sdk in subfolders(root / "sdk")))
 
 
-def _find_dotnet_root() -> "Path | None":
+def _dotnet_installs() -> list:
+    """Folders that may hold a .NET install, the preferred ones first."""
     home = Path.home()
     candidates = []
     # 1. An explicit DOTNET_ROOT, then the private copy from an earlier run.
@@ -390,16 +416,13 @@ def _find_dotnet_root() -> "Path | None":
         str(home / ".dotnet"),
         "/opt/homebrew/opt/dotnet@9/libexec", "/opt/homebrew/opt/dotnet/libexec",
         "/usr/local/opt/dotnet@9/libexec", "/usr/local/opt/dotnet/libexec")]
-    for candidate in candidates:
-        if dotnet_root_ok(candidate):
-            return candidate
-    return None
+    return candidates
 
 
-def _install_private_dotnet() -> Path:
+def _install_private_dotnet(why: str) -> Path:
     """Downloads the .NET SDK into .dotnet/ with Microsoft's install script. Nothing system-wide."""
     destination = ROOT / ".dotnet"
-    log("No .NET %d SDK found. Downloading a private copy into %s" % (DOTNET_MAJOR, destination))
+    log("%s Downloading a private copy into %s" % (why, destination))
     log("(one time: a 210 MB download, 600 MB on disk; delete that folder to remove it)")
     if not shutil.which("bash"):
         fail("bash is needed to run Microsoft's .NET install script. Install the .NET %d SDK from %s instead."
@@ -415,8 +438,13 @@ def _install_private_dotnet() -> Path:
     return destination
 
 
+_slnx_dotnet = None  # the .NET install an IDE can open the .slnx with; set by ensure_dotnet()
+
+
 def ensure_dotnet() -> None:
-    """Makes `dotnet` usable for the build, and DOTNET_ROOT known to the editor."""
+    """Makes `dotnet` usable for the build, and DOTNET_ROOT known to the editor. Also finds the
+    install that can open the .slnx, which is what an IDE has to build with."""
+    global _slnx_dotnet
     if IS_WINDOWS:
         # Visual Studio brings the SDK on Windows; check it, do not install it.
         sdks = (output_of(["dotnet", "--list-sdks"]) or "").split("\n") if shutil.which("dotnet") else []
@@ -424,7 +452,18 @@ def ensure_dotnet() -> None:
             log("WARNING: no .NET %d SDK found. Install it with Visual Studio or from %s"
                 % (DOTNET_MAJOR, DOTNET_DOWNLOAD_PAGE))
         return
-    root = _find_dotnet_root() or _install_private_dotnet()
+    # Building and running take the 9.x runtime; opening the .slnx takes a recent SDK. These can be
+    # two installs: a distribution's .NET 9 package has the runtime, but often an SDK from before
+    # the .slnx format. If no install on the machine can do one of the two, a private copy does both.
+    installs = _dotnet_installs()
+    root = next((install for install in installs if dotnet_root_ok(install)), None)
+    opens_slnx = [install for install in installs if slnx_msbuild(install)]
+    if root is None:
+        root = _install_private_dotnet("No .NET %d SDK found." % DOTNET_MAJOR)
+    elif not opens_slnx:
+        root = _install_private_dotnet("The .NET SDK in %s is too old to open .slnx solutions (that takes %s or newer)."
+                                       % (root, ".".join(str(part) for part in SLNX_MIN_SDK)))
+    _slnx_dotnet = root if slnx_msbuild(root) else (opens_slnx[0] if opens_slnx else None)
     # The editor loads the .NET runtime from DOTNET_ROOT (host/fxr/*/libhostfxr.*).
     os.environ["DOTNET_ROOT"] = str(root)
     os.environ["PATH"] = str(root) + os.pathsep + os.environ.get("PATH", "")
@@ -434,16 +473,27 @@ def ensure_dotnet() -> None:
 
 # --- SHADO_DIR ---------------------------------------------------------------
 
+_engine_dir_note = []  # what closing_notes() says about SHADO_DIR; set by set_engine_dir()
+
+
 def set_engine_dir(save_for_new_terminals: bool) -> None:
     """Points SHADO_DIR at this folder: for this run always, and for future terminals if asked."""
+    global _engine_dir_note
     value = str(ROOT)
+    # A program cannot change the variables of the shell that started it. So the terminal this
+    # script runs in has SHADO_DIR afterwards only if it had it before; the user is told if not.
+    inherited = os.environ.get(ENGINE_DIR_VAR)
+    in_this_terminal = bool(inherited) and os.path.realpath(inherited) == os.path.realpath(value)
     os.environ[ENGINE_DIR_VAR] = value
     if not save_for_new_terminals:
         return
+    saved = "%s is saved for terminals opened from now on. This terminal does not have it yet: " % ENGINE_DIR_VAR
 
     if IS_WINDOWS:
         if run(["setx", ENGINE_DIR_VAR, value], quiet=True, check=False) == 0:
             log("%s=%s (saved in your user environment variables)" % (ENGINE_DIR_VAR, value))
+            if not in_this_terminal:
+                _engine_dir_note = [saved + "open a new one."]
         else:
             log("WARNING: could not save %s. Set it yourself to: %s" % (ENGINE_DIR_VAR, value))
         return
@@ -459,12 +509,15 @@ def set_engine_dir(save_for_new_terminals: bool) -> None:
     export = "export %s=%s" % (ENGINE_DIR_VAR, shlex.quote(value))
     try:
         if _save_in_shell_profile(profile, export):
-            log("%s=%s (saved in %s; open a new terminal to pick it up)" % (ENGINE_DIR_VAR, value, profile))
+            log("%s=%s (saved in %s)" % (ENGINE_DIR_VAR, value, profile))
         else:
             log("%s=%s (already saved in %s)" % (ENGINE_DIR_VAR, value, profile))
     except (OSError, UnicodeError) as error:
         log("WARNING: could not save %s in %s (%s). Add this line yourself: %s"
             % (ENGINE_DIR_VAR, profile, error, export))
+        return
+    if not in_this_terminal:
+        _engine_dir_note = [saved + "open a new one, or run this here:", "    " + export]
 
 
 def _save_in_shell_profile(profile: Path, export: str) -> bool:
@@ -549,8 +602,9 @@ def run_editor() -> None:
 
 # --- game projects -----------------------------------------------------------
 
-def setup_project(folder: Path) -> None:
-    """Generates the C# solution of a game project and, on macOS/Linux, builds its script assembly."""
+def setup_project(folder: Path) -> "str | None":
+    """Generates the C# solution of a game project and, on macOS/Linux, builds its script assembly.
+    Returns the name of the solution to open in an IDE on macOS/Linux."""
     folder = folder.resolve()
     if folder.is_file():
         folder = folder.parent
@@ -561,7 +615,7 @@ def setup_project(folder: Path) -> None:
     generate(VS_ACTION, folder)
     if IS_WINDOWS:
         log("Open the .slnx in that folder with Visual Studio and build it.")
-        return
+        return None
 
     # The .sproj names the project and says where the editor loads its script assembly from.
     projects = sorted(folder.glob("*.sproj"))
@@ -584,9 +638,26 @@ def setup_project(folder: Path) -> None:
     if not assembly.is_file():
         fail("the build finished but %s is not there." % assembly)
     log("Done. The editor loads this project's scripts from %s" % assembly)
+    solutions = sorted(folder.glob("*.slnx"))
+    return solutions[0].name if solutions else None
 
 
 # --- main --------------------------------------------------------------------
+
+def closing_notes(solution: "str | None" = None) -> None:
+    """What is left for the user to do. Printed last, so that it is not lost in the output above."""
+    if solution and not IS_WINDOWS:
+        log("To edit the C# code, open %s in JetBrains Rider. If Rider reports MSB4068, it picked" % solution)
+        log("  an MSBuild that is too old for .slnx (Mono's, or a .NET SDK before %s)."
+            % ".".join(str(part) for part in SLNX_MIN_SDK))
+        msbuild = slnx_msbuild(_slnx_dotnet)
+        if msbuild:
+            log("  Then choose these in its Settings > Build, Execution, Deployment > Toolset and Build:")
+            log("    .NET CLI executable path:  %s" % (_slnx_dotnet / "dotnet"))
+            log("    MSBuild version:           %s" % msbuild)
+    for line in _engine_dir_note:
+        log(line)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -612,10 +683,11 @@ def main() -> None:
     set_engine_dir(not options.no_global_env)
 
     if options.project:
-        setup_project(Path(options.project))
+        closing_notes(setup_project(Path(options.project)))
         return
 
     if options.run and options.no_build:
+        closing_notes()
         run_editor()
 
     check_toolchain()
@@ -627,6 +699,7 @@ def main() -> None:
     if wants_build:
         build(options.clean)
     if options.run:
+        closing_notes("shado-opengl-api.slnx")  # before the editor takes over the terminal
         run_editor()
 
     if IS_WINDOWS:
@@ -635,7 +708,7 @@ def main() -> None:
         log("Done. Start the editor with: python3 scripts/setup.py --run --no-build")
     else:
         log("Done. Build and start the editor with: python3 scripts/setup.py --run")
-        log("To edit code, open shado-opengl-api.slnx in JetBrains Rider.")
+    closing_notes("shado-opengl-api.slnx")
 
 
 if __name__ == "__main__":

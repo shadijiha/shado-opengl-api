@@ -37,6 +37,14 @@ workspace "shado-opengl-api"
 -- cross-platform build scripts.
 BUILD_CSHARP = not (_ACTION == "gmake2" or _ACTION == "gmake")
 
+-- Visual Studio files generated on macOS/Linux hold the C# projects only. MSBuild has no
+-- Visual C++ targets there, so the .vcxproj projects could be neither loaded nor built, and a
+-- solution that lists them cannot be built as a whole. With them in the solution JetBrains
+-- Rider also picks Mono's MSBuild where Mono is installed, which cannot build the C# projects
+-- either; without them it picks the .NET SDK's. The native code is built with make.
+-- (For a vs action premake's target system is always windows, so the host is what tells.)
+BUILD_NATIVE = not (_ACTION and _ACTION:find("^vs") and os.host() ~= "windows")
+
 outputdir = "%{cfg.buildcfg}-%{cfg.system}-%{cfg.architecture}"
 
 -- Include deirectories relative to root folder
@@ -61,15 +69,19 @@ group "Dependancies"
 	if BUILD_CSHARP then
 		include "shado-opengl-api/vendor/Coral/Coral.Managed"
 	end
-	include "shado-opengl-api/vendor/Coral/Coral.Native"
-	include "shado-opengl-api/vendor/GLFW"
-	include "shado-opengl-api/vendor/GLEW"
-	include "shado-opengl-api/vendor/imgui"
-	include "shado-opengl-api/vendor/yaml-cpp"
-	include "shado-opengl-api/vendor/box2d"
-	include "shado-opengl-api/vendor/msdf-atlas-gen"
-	include "shado-opengl-api/vendor/shado-bin-serialization/shado-bin-serialization"
+	if BUILD_NATIVE then
+		include "shado-opengl-api/vendor/Coral/Coral.Native"
+		include "shado-opengl-api/vendor/GLFW"
+		include "shado-opengl-api/vendor/GLEW"
+		include "shado-opengl-api/vendor/imgui"
+		include "shado-opengl-api/vendor/yaml-cpp"
+		include "shado-opengl-api/vendor/box2d"
+		include "shado-opengl-api/vendor/msdf-atlas-gen"
+		include "shado-opengl-api/vendor/shado-bin-serialization/shado-bin-serialization"
+	end
 group ""
+
+if BUILD_NATIVE then
 
 -- macOS/Linux settings for vendored projects whose own premake files only
 -- cover Windows. They are set here, not inside the submodules, so that a fresh
@@ -93,6 +105,8 @@ project "shado-bin-serialization"
 include "shado-opengl-api"
 include "sandbox"
 include "shado-editor"
+
+end -- BUILD_NATIVE
 
 if BUILD_CSHARP then
 	include "Shado-script-core"
