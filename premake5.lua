@@ -97,3 +97,35 @@ include "shado-editor"
 if BUILD_CSHARP then
 	include "Shado-script-core"
 end
+
+-- On macOS/Linux the Visual C++ projects are in the solution to be looked at, not to be built:
+-- MSBuild has no Visual C++ targets there, and make builds the native code.
+if _ACTION and _ACTION:find("^vs") and os.host() ~= "windows" then
+	-- Marked as not built, they leave a whole-solution build to the C# projects, which do build.
+	workspace "shado-opengl-api"
+		filter "not language:C#"
+			if excludefrombuild then
+				excludefrombuild "On"
+			else
+				flags { "ExcludeFromBuild" } -- premake before 5.0.0
+			end
+		filter {}
+
+	-- The .NET SDK's MSBuild refuses to even open a .vcxproj whose Visual C++ imports are missing
+	-- (MSB4278), and an IDE then shows the project as failed. Imported only where they exist, the
+	-- project opens and its files are listed.
+	require("vstudio")
+	local vc2010 = premake.vstudio.vc2010
+	for writer, file in pairs({
+		importDefaultProps = "Microsoft.Cpp.Default.props",
+		importLanguageSettings = "Microsoft.Cpp.props",
+		importLanguageTargets = "Microsoft.Cpp.targets",
+	}) do
+		if vc2010[writer] then
+			premake.override(vc2010, writer, function(base, prj)
+				local import = "$(VCTargetsPath)\\" .. file
+				premake.w('<Import Project="%s" Condition="Exists(\'%s\')" />', import, import)
+			end)
+		end
+	end
+end

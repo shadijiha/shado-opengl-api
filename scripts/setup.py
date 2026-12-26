@@ -13,11 +13,17 @@ be installed by hand with Homebrew, apt and the like:
   premake          the latest official release is downloaded into premake/bin/,
                    and replaced when a newer one comes out
   .NET 9 SDK       an installed one is used; otherwise (macOS/Linux) a private
-                   copy is downloaded into .dotnet/
+                   copy is downloaded into .dotnet/. That also happens when no SDK
+                   on the machine is recent enough to open a .slnx solution
   C++ compiler     checked only: it comes with the OS (Xcode command line tools,
                    gcc, Visual Studio)
   SHADO_DIR        environment variable holding the engine folder, saved for new
-                   terminals so game projects anywhere on disk can find the engine
+                   terminals so game projects anywhere on disk can find the engine.
+                   On macOS/Linux the terminal the script was typed into then gets
+                   a new shell, one that has it
+
+On macOS/Linux the script also tells JetBrains Rider which MSBuild to build the
+generated solution with. Left to choose, Rider picks one that cannot.
 
 Only the Python standard library is used (Python 3.8 or newer).
 """
@@ -40,6 +46,7 @@ import time
 import urllib.request
 import zipfile
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM = platform.system()  # "Windows", "Darwin" or "Linux"
@@ -49,7 +56,8 @@ IS_WINDOWS = SYSTEM == "Windows"
 
 ENGINE_DIR_VAR = "SHADO_DIR"
 
-# Visual Studio 2026 solution (.slnx). JetBrains Rider opens it on macOS/Linux.
+# Visual Studio 2026 solution (.slnx). JetBrains Rider opens it on macOS/Linux, where its C++
+# projects are only there to be looked at (see premake5.lua): make builds the native code.
 VS_ACTION = "vs2026"
 MAKE_ACTION = "gmake"
 
@@ -70,6 +78,9 @@ PREMAKE_BINARY = ROOT / "premake" / "bin" / ("premake5.exe" if IS_WINDOWS else "
 
 # The C# assemblies target net9.0, so the 9.x runtime has to be present.
 DOTNET_MAJOR = 9
+# MSBuild reads the .slnx solution format since the .NET SDK 9.0.200. An older one, and the MSBuild
+# that comes with Mono, stops at the first line of a .slnx with error MSB4068.
+SLNX_MIN_SDK = (9, 0, 200)
 DOTNET_INSTALL_SCRIPT = "https://dot.net/v1/dotnet-install.sh"
 DOTNET_DOWNLOAD_PAGE = "https://dotnet.microsoft.com/download/dotnet/%d.0" % DOTNET_MAJOR
 
@@ -354,6 +365,26 @@ def _sdk_majors(sdk_names) -> list:
     return [int(major) for major in majors if major.isdigit()]
 
 
+def slnx_msbuild(root: "Path | None") -> "Path | None":
+    """The MSBuild.dll of this .NET install if it can open a .slnx solution, otherwise None.
+    `dotnet` runs the newest SDK of an install, so that is the one looked at."""
+    if not root:
+        return None
+
+    def version(sdk: Path) -> tuple:  # "9.0.119" -> (9, 0, 119); a preview counts as its release
+        found = re.match(r"(\d+)\.(\d+)\.(\d+)", sdk.name)
+        return tuple(int(part) for part in found.groups()) if found else (0, 0, 0)
+
+    sdks = sorted(subfolders(root / "sdk"), key=version)
+    if not sdks or version(sdks[-1]) < SLNX_MIN_SDK:
+        return None
+    msbuild = sdks[-1] / "MSBuild.dll"
+    try:
+        return msbuild if msbuild.is_file() and (root / "dotnet").is_file() else None
+    except OSError:  # a folder we are not allowed to look into
+        return None
+
+
 def dotnet_root_ok(root: "Path | None") -> bool:
     """True if this .NET install can build the C# projects (SDK 9+) and host them (9.x runtime)."""
     if not root:
@@ -371,7 +402,8 @@ def dotnet_root_ok(root: "Path | None") -> bool:
     return any(major >= DOTNET_MAJOR for major in _sdk_majors(sdk.name for sdk in subfolders(root / "sdk")))
 
 
-def _find_dotnet_root() -> "Path | None":
+def _dotnet_installs() -> list:
+    """Folders that may hold a .NET install, the preferred ones first."""
     home = Path.home()
     candidates = []
     # 1. An explicit DOTNET_ROOT, then the private copy from an earlier run.
@@ -390,16 +422,13 @@ def _find_dotnet_root() -> "Path | None":
         str(home / ".dotnet"),
         "/opt/homebrew/opt/dotnet@9/libexec", "/opt/homebrew/opt/dotnet/libexec",
         "/usr/local/opt/dotnet@9/libexec", "/usr/local/opt/dotnet/libexec")]
-    for candidate in candidates:
-        if dotnet_root_ok(candidate):
-            return candidate
-    return None
+    return candidates
 
 
-def _install_private_dotnet() -> Path:
+def _install_private_dotnet(why: str) -> Path:
     """Downloads the .NET SDK into .dotnet/ with Microsoft's install script. Nothing system-wide."""
     destination = ROOT / ".dotnet"
-    log("No .NET %d SDK found. Downloading a private copy into %s" % (DOTNET_MAJOR, destination))
+    log("%s Downloading a private copy into %s" % (why, destination))
     log("(one time: a 210 MB download, 600 MB on disk; delete that folder to remove it)")
     if not shutil.which("bash"):
         fail("bash is needed to run Microsoft's .NET install script. Install the .NET %d SDK from %s instead."
@@ -415,8 +444,13 @@ def _install_private_dotnet() -> Path:
     return destination
 
 
+_slnx_dotnet = None  # the .NET install an IDE can open the .slnx with; set by ensure_dotnet()
+
+
 def ensure_dotnet() -> None:
-    """Makes `dotnet` usable for the build, and DOTNET_ROOT known to the editor."""
+    """Makes `dotnet` usable for the build, and DOTNET_ROOT known to the editor. Also finds the
+    install that can open the .slnx, which is what an IDE has to build with."""
+    global _slnx_dotnet
     if IS_WINDOWS:
         # Visual Studio brings the SDK on Windows; check it, do not install it.
         sdks = (output_of(["dotnet", "--list-sdks"]) or "").split("\n") if shutil.which("dotnet") else []
@@ -424,7 +458,24 @@ def ensure_dotnet() -> None:
             log("WARNING: no .NET %d SDK found. Install it with Visual Studio or from %s"
                 % (DOTNET_MAJOR, DOTNET_DOWNLOAD_PAGE))
         return
-    root = _find_dotnet_root() or _install_private_dotnet()
+    # Building and running take the 9.x runtime; opening the .slnx takes a recent SDK. These can be
+    # two installs: a distribution's .NET 9 package has the runtime, but often an SDK from before
+    # the .slnx format. If no install on the machine can do one of the two, a private copy does both.
+    installs = _dotnet_installs()
+    root = next((install for install in installs if dotnet_root_ok(install)), None)
+    opens_slnx = [install for install in installs if slnx_msbuild(install)]
+    if root is None:
+        root = _install_private_dotnet("No .NET SDK with the %d.x runtime found (the engine's C# code needs that "
+                                       "runtime; a newer one does not replace it)." % DOTNET_MAJOR)
+    elif not opens_slnx:
+        root = _install_private_dotnet("The .NET SDK in %s is too old to open .slnx solutions (that takes %s or newer)."
+                                       % (root, ".".join(str(part) for part in SLNX_MIN_SDK)))
+    # For the IDE the install that builds comes first, but an SDK the user installed comes before the
+    # private copy: the IDE finds such an install by itself too, and it is still there when .dotnet/
+    # is deleted.
+    private = os.path.realpath(str(ROOT / ".dotnet"))
+    for_ide = sorted([root] + opens_slnx, key=lambda install: os.path.realpath(str(install)) == private)
+    _slnx_dotnet = next((install for install in for_ide if slnx_msbuild(install)), None)
     # The editor loads the .NET runtime from DOTNET_ROOT (host/fxr/*/libhostfxr.*).
     os.environ["DOTNET_ROOT"] = str(root)
     os.environ["PATH"] = str(root) + os.pathsep + os.environ.get("PATH", "")
@@ -432,39 +483,228 @@ def ensure_dotnet() -> None:
     log(".NET: " + str(root))
 
 
+# --- JetBrains Rider (macOS/Linux) -------------------------------------------
+
+# Rider keeps the personal settings of a solution next to it, in <name>.sln.DotSettings.user (it
+# uses that name for a .slnx too). These entries of it say which MSBuild builds the solution.
+RIDER_TOOLSET_SETTING = "/Default/Environment/Hierarchy/Build/BuildTool/%s/@EntryValue"
+RIDER_NO_SETTINGS = ('<wpf:ResourceDictionary xml:space="preserve" '
+                     'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" '
+                     'xmlns:s="clr-namespace:System;assembly=mscorlib" '
+                     'xmlns:ss="urn:shemas-jetbrains-com:settings-storage-xaml" '
+                     'xmlns:wpf="http://schemas.microsoft.com/winfx/2006/xaml/presentation">'
+                     '</wpf:ResourceDictionary>')
+
+_rider_msbuild = None  # the MSBuild that Rider was told to use; set by point_rider_at_msbuild()
+
+
+def point_rider_at_msbuild(folder: Path) -> None:
+    """Tells JetBrains Rider to build the solutions in `folder` with the MSBuild that
+    ensure_dotnet() found. Left to detect one, Rider takes Mono's MSBuild for a solution that
+    lists .vcxproj projects, and that one can open neither a .slnx nor a .NET 9 project."""
+    global _rider_msbuild
+    msbuild = None if IS_WINDOWS else slnx_msbuild(_slnx_dotnet)
+    if not msbuild:
+        return
+    try:
+        listed = (msbuild.parent / "MSBuild.deps.json").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        listed = ""
+    version = re.search(r'"Microsoft\.Build/(\d+)\.', listed)
+    if not version:
+        return  # an SDK laid out in a way this script does not know: leave Rider's settings alone
+    entries = (("CustomBuildToolPath", "String", str(msbuild)),
+               ("DotNetCliExePath", "String", str(_slnx_dotnet / "dotnet")),
+               # Rider's number for an MSBuild version: its major version in the upper 16 bits.
+               ("MsbuildVersion", "Int64", str(int(version.group(1)) << 16)))
+    for solution in sorted(folder.glob("*.slnx")):
+        settings = solution.with_name(solution.stem + ".sln.DotSettings.user")
+        try:
+            _put_in_rider_settings(settings, entries)
+            _rider_msbuild = msbuild
+        except (OSError, ValueError) as error:  # ValueError: not UTF-8, or not a settings file
+            log("WARNING: could not write %s (%s)." % (settings, error))
+
+
+def _put_in_rider_settings(settings: Path, entries) -> bool:
+    """Sets these entries in a Rider settings file; whatever else the file holds stays as it is.
+    Returns False if the file already said the same."""
+    raw = {"encoding": "utf-8", "newline": ""}  # nothing translated: Rider's line ends and BOM stay
+    end = "</wpf:ResourceDictionary>"
+    before = None
+    if settings.exists():
+        with open(str(settings), "r", **raw) as handle:
+            before = handle.read()
+    if before is None or not before.strip():
+        text = RIDER_NO_SETTINGS
+    elif end in before:
+        text = before
+    else:
+        raise ValueError("it does not look like a settings file written by Rider")
+    for name, kind, value in entries:
+        key = RIDER_TOOLSET_SETTING % name
+        entry = '<s:%s x:Key="%s">%s</s:%s>' % (kind, key, escape(value), kind)
+        present = re.search(r'<s:\w+ x:Key="%s"(?:\s*/>|>.*?</s:\w+>)' % re.escape(key), text, re.DOTALL)
+        if present:
+            text = text[:present.start()] + entry + text[present.end():]
+        else:  # Rider's own layout: one entry a line, the closing tag right behind the last one
+            at = text.rindex(end)
+            text = text[:at] + "\n\t" + entry + text[at:]
+    if text == before:
+        return False
+    temporary = settings.with_name(settings.name + ".shado-tmp")
+    with open(str(temporary), "w", **raw) as handle:
+        handle.write(text)
+    os.replace(str(temporary), str(settings))
+    return True
+
+
 # --- SHADO_DIR ---------------------------------------------------------------
+
+# The environment this script was started with, before it adds .NET and the like for the programs
+# it runs. A new shell for the terminal gets this one, plus SHADO_DIR.
+_STARTING_ENVIRONMENT = dict(os.environ)
+
+_engine_dir_note = []  # what closing_notes() says about SHADO_DIR if no new shell is started
+_terminal_lacks_engine_dir = False  # SHADO_DIR is saved, but the terminal this runs in lacks it
+_UNKNOWN = object()
+_shell_for_terminal = _UNKNOWN  # see shell_for_this_terminal()
+
+
+def _exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def shell_startup_files() -> list:
+    """The startup files to export SHADO_DIR from: the one of the user's shell, created if need be,
+    and those of zsh and bash that exist already, so that the other shell has it too."""
+    home = Path.home()
+    zsh = Path(os.environ.get("ZDOTDIR") or str(home)) / ".zshenv"  # every zsh reads it, interactive or not
+    bashrc = home / ".bashrc"  # an interactive bash that is no login shell reads it (terminals on Linux)
+    # A login bash (macOS terminals, ssh) reads only the first of these that exists. Creating a
+    # .bash_profile would hide the user's .profile from it, so the one bash reads is the one used.
+    bash_login = next((home / name for name in (".bash_profile", ".bash_login", ".profile")
+                       if _exists(home / name)), None)
+    shell = Path(os.environ.get("SHELL", "")).name
+    if shell == "zsh":
+        own = zsh
+    elif shell == "bash":
+        own = (bash_login or home / ".bash_profile") if SYSTEM == "Darwin" else bashrc
+    else:
+        own = home / ".profile"
+    files = [own]
+    for other in (zsh, bashrc, bash_login):
+        if other is not None and other not in files and _exists(other):
+            files.append(other)
+    return files
+
 
 def set_engine_dir(save_for_new_terminals: bool) -> None:
     """Points SHADO_DIR at this folder: for this run always, and for future terminals if asked."""
+    global _engine_dir_note, _terminal_lacks_engine_dir
     value = str(ROOT)
+    # A program cannot change the variables of the shell that started it. So the terminal this
+    # script runs in has SHADO_DIR afterwards only if it had it before. If it did not, the script
+    # ends by starting a new shell in it (start_shell_for_this_terminal), or says what to type.
+    inherited = os.environ.get(ENGINE_DIR_VAR)
+    in_this_terminal = bool(inherited) and os.path.realpath(inherited) == os.path.realpath(value)
     os.environ[ENGINE_DIR_VAR] = value
     if not save_for_new_terminals:
         return
+    saved = "%s is saved for terminals opened from now on. This terminal does not have it yet: " % ENGINE_DIR_VAR
 
     if IS_WINDOWS:
+        # setx writes it to the user's environment variables in the registry, for programs started later.
         if run(["setx", ENGINE_DIR_VAR, value], quiet=True, check=False) == 0:
             log("%s=%s (saved in your user environment variables)" % (ENGINE_DIR_VAR, value))
+            if not in_this_terminal:
+                _terminal_lacks_engine_dir = True
+                _engine_dir_note = [saved + "open a new one, or run this here:",
+                                    "    PowerShell:  $env:%s = '%s'" % (ENGINE_DIR_VAR, value.replace("'", "''")),
+                                    '    cmd:         set "%s=%s"' % (ENGINE_DIR_VAR, value)]
         else:
             log("WARNING: could not save %s. Set it yourself to: %s" % (ENGINE_DIR_VAR, value))
         return
 
-    # There is no registry on macOS/Linux: the variable is exported from the shell's startup file.
-    shell = Path(os.environ.get("SHELL", "")).name
-    if shell == "zsh":
-        profile = Path(os.environ.get("ZDOTDIR") or str(Path.home())) / ".zshenv"
-    elif shell == "bash":
-        profile = Path.home() / (".bash_profile" if SYSTEM == "Darwin" else ".bashrc")
-    else:
-        profile = Path.home() / ".profile"
+    # There is no registry on macOS/Linux: the variable is exported from the shells' startup files.
     export = "export %s=%s" % (ENGINE_DIR_VAR, shlex.quote(value))
+    holding, added = [], False
+    for profile in shell_startup_files():
+        try:
+            added = _save_in_shell_profile(profile, export) or added
+            holding.append(str(profile))
+        except (OSError, UnicodeError) as error:
+            log("WARNING: could not save %s in %s (%s). Add this line yourself: %s"
+                % (ENGINE_DIR_VAR, profile, error, export))
+    if not holding:
+        return
+    log("%s=%s (%s in %s)" % (ENGINE_DIR_VAR, value, "saved" if added else "already saved", ", ".join(holding)))
+    if not in_this_terminal:
+        _terminal_lacks_engine_dir = True
+        _engine_dir_note = [saved + "open a new one, or run this here:", "    " + export]
+
+
+def shell_for_this_terminal() -> "tuple | None":
+    """(path, argv[0]) of a new shell to start in the terminal this script was typed into, so that
+    the terminal has SHADO_DIR. None if there is no such shell to start: the terminal has the
+    variable already, or the script was not started from the prompt of an interactive zsh or bash
+    (but from Windows, a script, an IDE, a pipe)."""
+    global _shell_for_terminal
+    if _shell_for_terminal is _UNKNOWN:
+        _shell_for_terminal = None
+        if _terminal_lacks_engine_dir and not IS_WINDOWS:
+            _shell_for_terminal = _interactive_parent_shell()
+    return _shell_for_terminal
+
+
+def _interactive_parent_shell() -> "tuple | None":
     try:
-        if _save_in_shell_profile(profile, export):
-            log("%s=%s (saved in %s; open a new terminal to pick it up)" % (ENGINE_DIR_VAR, value, profile))
-        else:
-            log("%s=%s (already saved in %s)" % (ENGINE_DIR_VAR, value, profile))
-    except (OSError, UnicodeError) as error:
-        log("WARNING: could not save %s in %s (%s). Add this line yourself: %s"
-            % (ENGINE_DIR_VAR, profile, error, export))
+        if not all(os.isatty(fd) for fd in (0, 1, 2)):
+            return None
+        parent = os.getppid()
+        # An interactive shell starts each command in a process group of its own and hands it the
+        # terminal (job control). A shell that runs a script or a -c command does neither.
+        if os.getpgid(parent) == os.getpgrp() or os.tcgetpgrp(0) != os.getpgrp():
+            return None
+    except OSError:
+        return None
+    words = (output_of(["ps", "-o", "args=", "-p", str(parent)]) or "").split()
+    if not words:
+        return None
+    name = os.path.basename(words[0].lstrip("-"))
+    options = words[1:]
+    if name not in ("zsh", "bash") or any(not word.startswith("-") for word in options):
+        return None  # another program, or a shell that runs a script
+    clusters = [word[1:] for word in options if not word.startswith("--")]
+    if any("c" in cluster for cluster in clusters):
+        return None  # a shell that runs a -c command
+    login = words[0].startswith("-") or "--login" in options or any("l" in cluster for cluster in clusters)
+    configured = os.environ.get("SHELL", "")
+    path = configured if Path(configured).name == name and os.access(configured, os.X_OK) else shutil.which(name)
+    return (path, "-" + name if login else name) if path else None
+
+
+def start_shell_for_this_terminal() -> None:
+    """Replaces this script with a new shell in its terminal, one that has SHADO_DIR, if there is one
+    to start (see shell_for_this_terminal). The shell that started the script is still there below
+    it, without the variable: exit goes back to it."""
+    shell = shell_for_this_terminal()
+    if not shell:
+        return
+    path, argv0 = shell
+    environment = dict(_STARTING_ENVIRONMENT)
+    environment[ENGINE_DIR_VAR] = str(ROOT)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        os.execve(path, [argv0], environment)
+    except OSError as error:
+        log("WARNING: could not start %s (%s)." % (path, error))
+        for line in _engine_dir_note:
+            log(line)
 
 
 def _save_in_shell_profile(profile: Path, export: str) -> bool:
@@ -543,14 +783,28 @@ def run_editor() -> None:
         fail("the editor is not built yet. Run: python3 scripts/setup.py --run")
     log("Starting the editor: %s" % editor.relative_to(ROOT))
     sys.stdout.flush()
-    os.chdir(str(ROOT))
-    os.execv(str(editor), [str(editor)])
+    if not shell_for_this_terminal():
+        os.chdir(str(ROOT))
+        os.execv(str(editor), [str(editor)])
+    # The terminal gets a new shell once the editor is closed, so the editor runs as a child.
+    process = subprocess.Popen([str(editor)], cwd=str(ROOT))
+    while True:
+        try:
+            code = process.wait()
+            break
+        except KeyboardInterrupt:  # Ctrl-C reached the editor as well; it decides when it is done
+            pass
+    if code:
+        log("The editor %s." % ("exited with code %d" % code if code > 0 else "was stopped by signal %d" % -code))
+    start_shell_for_this_terminal()
+    sys.exit(code if code >= 0 else 128 - code)
 
 
 # --- game projects -----------------------------------------------------------
 
-def setup_project(folder: Path) -> None:
-    """Generates the C# solution of a game project and, on macOS/Linux, builds its script assembly."""
+def setup_project(folder: Path) -> "str | None":
+    """Generates the C# solution of a game project and, on macOS/Linux, builds its script assembly.
+    Returns the name of the solution to open in an IDE on macOS/Linux."""
     folder = folder.resolve()
     if folder.is_file():
         folder = folder.parent
@@ -559,9 +813,10 @@ def setup_project(folder: Path) -> None:
 
     log("Generating the C# solution in %s" % folder)
     generate(VS_ACTION, folder)
+    point_rider_at_msbuild(folder)
     if IS_WINDOWS:
         log("Open the .slnx in that folder with Visual Studio and build it.")
-        return
+        return None
 
     # The .sproj names the project and says where the editor loads its script assembly from.
     projects = sorted(folder.glob("*.sproj"))
@@ -584,9 +839,37 @@ def setup_project(folder: Path) -> None:
     if not assembly.is_file():
         fail("the build finished but %s is not there." % assembly)
     log("Done. The editor loads this project's scripts from %s" % assembly)
+    solutions = sorted(folder.glob("*.slnx"))
+    return solutions[0].name if solutions else None
 
 
 # --- main --------------------------------------------------------------------
+
+def closing_notes(solution: "str | None" = None, before_editor: bool = False) -> None:
+    """What is left for the user to do. Printed last, so that it is not lost in the output above."""
+    if solution and not IS_WINDOWS and _rider_msbuild:
+        log("To edit code, open %s in JetBrains Rider. Rider is set to build it with this MSBuild:" % solution)
+        log("  %s" % _rider_msbuild)
+    elif solution and not IS_WINDOWS:
+        log("To edit code, open %s in JetBrains Rider. If Rider reports MSB4068, it picked an MSBuild" % solution)
+        log("  that is too old for .slnx (Mono's, or a .NET SDK before %s)."
+            % ".".join(str(part) for part in SLNX_MIN_SDK))
+        msbuild = slnx_msbuild(_slnx_dotnet)
+        if msbuild:
+            log("  Then choose these in its Settings > Build, Execution, Deployment > Toolset and Build:")
+            log("    .NET CLI executable path:  %s" % (_slnx_dotnet / "dotnet"))
+            log("    MSBuild version:           %s" % msbuild)
+    if not _terminal_lacks_engine_dir:
+        return
+    shell = shell_for_this_terminal()
+    if shell:
+        log("%s is saved for terminals opened from now on. %s this terminal gets a new %s that has it"
+            % (ENGINE_DIR_VAR, "When the editor closes," if before_editor else "Now", shell[1].lstrip("-")))
+        log("  (exit goes back to the shell you were in, which does not have it).")
+    else:
+        for line in _engine_dir_note:
+            log(line)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -612,10 +895,12 @@ def main() -> None:
     set_engine_dir(not options.no_global_env)
 
     if options.project:
-        setup_project(Path(options.project))
+        closing_notes(setup_project(Path(options.project)))
+        start_shell_for_this_terminal()
         return
 
     if options.run and options.no_build:
+        closing_notes(before_editor=True)
         run_editor()
 
     check_toolchain()
@@ -623,10 +908,12 @@ def main() -> None:
     if not IS_WINDOWS:
         generate(MAKE_ACTION)
     generate(VS_ACTION)
+    point_rider_at_msbuild(ROOT)
 
     if wants_build:
         build(options.clean)
     if options.run:
+        closing_notes("shado-opengl-api.slnx", before_editor=True)  # before the editor takes the terminal
         run_editor()
 
     if IS_WINDOWS:
@@ -635,7 +922,8 @@ def main() -> None:
         log("Done. Start the editor with: python3 scripts/setup.py --run --no-build")
     else:
         log("Done. Build and start the editor with: python3 scripts/setup.py --run")
-        log("To edit code, open shado-opengl-api.slnx in JetBrains Rider.")
+    closing_notes("shado-opengl-api.slnx")
+    start_shell_for_this_terminal()
 
 
 if __name__ == "__main__":
