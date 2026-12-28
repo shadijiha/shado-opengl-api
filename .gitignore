@@ -48,3 +48,5 @@ shado-editor/ScriptCore
 Shado-script-core/obj
 
 shado-opengl-api.sln.DotSettings.user
+
+.DS_Store
