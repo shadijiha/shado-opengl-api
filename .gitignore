@@ -47,6 +47,7 @@ shado-editor/ScriptCore
 
 Shado-script-core/obj
 
-shado-opengl-api.sln.DotSettings.user
+# JetBrains Rider's personal settings of a solution; scripts/setup.py writes one on macOS/Linux
+*.DotSettings.user
 
 .DS_Store
